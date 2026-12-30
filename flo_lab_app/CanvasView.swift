@@ -1,53 +1,49 @@
 import SwiftUI
 import AppKit
 
-struct FloNode: Identifiable {
-    let id = UUID()
-    var position: CGPoint
-    var title: String
-    var input: String
-    var transform: String
-    var output: String
-}
-
 struct CanvasView: View {
+    private let nodeWidth: CGFloat = 260
+    private let nodeSpacing: CGFloat = 40
+
     @State private var nodes: [FloNode] = [
         FloNode(
-            position: CGPoint(x: 120, y: 120),
-            title: "Hello Transform",
-            input: "{\n  \"message\": \"hello\"\n}",
-            transform: """
-{
-  "transform": {
-    "select": [
-      {
-        "if": {
-          "p": {
-            "equal": [
-              { "getmember": { "name": "message" } },
-              { "string": "hello" }
-            ]
-          },
-          "then": {
-            "setmember": {
-              "name": "message",
-              "value": { "string": "world" }
-            }
-          }
-        }
-      },
-      { "cur": {} }
-    ]
-  }
-}
-""",
+            position: CGPoint(x: 150, y: 300),
+            title: "data",
+            kind: .data,
+            fileURL: FloNodeKind.data.defaultFileURL,
+            content: "",
+            output: ""
+        ),
+        FloNode(
+            position: CGPoint(x: 450, y: 300),
+            title: "transform",
+            kind: .transform,
+            fileURL: FloNodeKind.transform.defaultFileURL,
+            content: "",
+            output: ""
+        ),
+        FloNode(
+            position: CGPoint(x: 750, y: 300),
+            title: "result",
+            kind: .result,
+            fileURL: nil,
+            content: "",
             output: ""
         )
     ]
+    @State private var connections: [FloConnection] = []
+    @State private var nodeSizes: [UUID: CGSize] = [:]
+    @State private var pendingConnection: (sourceID: UUID, endPoint: CGPoint)? = nil
+    @State private var didConnectDefaults = false
+    @State private var lastNodeDragTranslation: CGSize = .zero
+    @State private var fileWatchers: [String: NodeFileWatcher] = [:]
+    @State private var reloadWorkItem: DispatchWorkItem? = nil
+
     @State private var canvasOffset: CGSize = .zero
     @State private var dragOffset: CGSize = .zero
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
+    @State private var scrollMonitor: Any? = nil
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -57,44 +53,157 @@ struct CanvasView: View {
             GeometryReader { _ in
                 ZStack(alignment: .topLeading) {
                     canvasBackground
+                    connectionCanvas
                     ForEach($nodes) { $node in
-                        FloNodeView(node: $node, onRun: { run(node: &node) }, onDelete: { delete(node: node) })
-                            .frame(width: 360)
-                            .position(
-                                x: node.position.x * scale + canvasOffset.width + dragOffset.width,
-                                y: node.position.y * scale + canvasOffset.height + dragOffset.height
-                            )
+                        FloNodeView(
+                            node: $node,
+                            incomingLinks: incomingLinks(for: node.id),
+                            onRun: { evaluate() },
+                            onChooseFile: { chooseFile(for: node.id) },
+                            onEditFile: { editFile(for: node.id) },
+                            onDelete: { delete(node: node) },
+                            onMoveChanged: { moveNode(node.id, translation: $0) },
+                            onMoveEnded: { _ in
+                                lastNodeDragTranslation = .zero
+                                saveLayout()
+                            },
+                            onDisconnect: { connectionID in disconnect(connectionID) },
+                            onConnectionDragChanged: { location in
+                                pendingConnection = (sourceID: node.id, endPoint: location)
+                            },
+                            onConnectionDragEnded: { location in
+                                finishConnection(from: node.id, at: location)
+                            }
+                        )
+                        .frame(width: nodeWidth)
+                        .scaleEffect(scale, anchor: .center)
+                        .background(
+                            GeometryReader { nodeGeometry in
+                                Color.clear.preference(
+                                    key: NodeSizeKey.self,
+                                    value: [node.id: nodeGeometry.size]
+                                )
+                            }
+                        )
+                        .position(
+                            x: node.position.x * scale + canvasOffset.width + dragOffset.width,
+                            y: node.position.y * scale + canvasOffset.height + dragOffset.height
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
+                .coordinateSpace(name: "canvas")
                 .gesture(panGesture)
                 .gesture(magnificationGesture)
             }
 
             HStack(spacing: 12) {
-                Button("Add Node") {
-                    addNode()
+                Button { addNode(kind: .data) } label: {
+                    Image(systemName: "doc.badge.plus")
                 }
-                Button("Reset View") {
+                .help("Add Data")
+                .accessibilityLabel("Add Data")
+
+                Button { addNode(kind: .transform) } label: {
+                    Image(systemName: "wand.and.stars")
+                }
+                .help("Add Transform")
+                .accessibilityLabel("Add Transform")
+
+                Button { addNode(kind: .result) } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                }
+                .help("Add Result")
+                .accessibilityLabel("Add Result")
+
+                Button { evaluate() } label: {
+                    Image(systemName: "play.circle.fill")
+                }
+                .help("Run All")
+                .accessibilityLabel("Run All")
+
+                Button {
                     canvasOffset = .zero
                     dragOffset = .zero
                     scale = 1.0
                     lastScale = 1.0
+                    saveLayout()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
                 }
-                Text("Pan: drag  Zoom: pinch  Nodes: run flo transforms via C++ interop")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .help("Reset View")
+                .accessibilityLabel("Reset View")
             }
             .padding(12)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
             .padding()
         }
+        .onPreferenceChange(NodeSizeKey.self) { nodeSizes = $0 }
         .onAppear {
-            for i in nodes.indices {
-                run(node: &nodes[i])
+            if !didConnectDefaults {
+                didConnectDefaults = true
+                if !loadLayout(),
+                   let data = nodes.first(where: { $0.kind == .data }),
+                   let transform = nodes.first(where: { $0.kind == .transform }),
+                   let result = nodes.first(where: { $0.kind == .result }) {
+                    connections = [
+                        FloConnection(sourceID: data.id, targetID: transform.id),
+                        FloConnection(sourceID: transform.id, targetID: result.id)
+                    ]
+                }
             }
+            reloadFileContents()
+            evaluate()
+            syncFileWatchers()
+            installScrollMonitor()
         }
+        .onDisappear {
+            if let monitor = scrollMonitor {
+                NSEvent.removeMonitor(monitor)
+                scrollMonitor = nil
+            }
+            reloadWorkItem?.cancel()
+            reloadWorkItem = nil
+            for watcher in fileWatchers.values { watcher.stop() }
+            fileWatchers = [:]
+        }
+    }
+
+    private func installScrollMonitor() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            let app = NSApplication.shared
+            guard let window = event.window ?? app.keyWindow ?? app.mainWindow ?? app.windows.first,
+                  let contentView = window.contentView else { return event }
+            let windowPoint = event.locationInWindow
+            if let hitView = contentView.hitTest(windowPoint), isInsideScrollView(hitView) {
+                return event
+            }
+            let point = CGPoint(x: windowPoint.x, y: contentView.bounds.height - windowPoint.y)
+            let delta = event.scrollingDeltaY
+            guard abs(delta) > 0.001 else { return event }
+            let sensitivity: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.05
+            let newScale = min(max(scale * exp(delta * sensitivity), 0.25), 3.0)
+            let ratio = newScale / scale
+            canvasOffset = CGSize(
+                width: point.x - (point.x - canvasOffset.width) * ratio,
+                height: point.y - (point.y - canvasOffset.height) * ratio
+            )
+            scale = newScale
+            lastScale = newScale
+            saveLayout()
+            return nil
+        }
+    }
+
+    private func isInsideScrollView(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let candidate = current {
+            if candidate is NSScrollView { return true }
+            current = candidate.superview
+        }
+        return false
     }
 
     private var canvasBackground: some View {
@@ -120,6 +229,72 @@ struct CanvasView: View {
         }
     }
 
+    private var connectionCanvas: some View {
+        Canvas { context, _ in
+            for connection in connections {
+                guard let start = portPosition(nodeID: connection.sourceID, isOutput: true),
+                      let end = portPosition(nodeID: connection.targetID, isOutput: false) else { continue }
+                drawConnection(in: &context, from: start, to: end, dashed: false)
+            }
+            if let pending = pendingConnection, let start = portPosition(nodeID: pending.sourceID, isOutput: true) {
+                drawConnection(in: &context, from: start, to: pending.endPoint, dashed: true)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func drawConnection(in context: inout GraphicsContext, from start: CGPoint, to end: CGPoint, dashed: Bool) {
+        let dx = max(60, abs(end.x - start.x) * 0.4)
+        let control1 = CGPoint(x: start.x + dx, y: start.y)
+        let control2 = CGPoint(x: end.x - dx, y: end.y)
+        var path = Path()
+        path.move(to: start)
+        path.addCurve(to: end, control1: control1, control2: control2)
+        let color: Color = dashed ? .orange : .accentColor
+        context.stroke(
+            path,
+            with: .color(color),
+            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: dashed ? [6, 4] : [])
+        )
+
+        let vx = end.x - control2.x
+        let vy = end.y - control2.y
+        let length = max(1, hypot(vx, vy))
+        let ux = vx / length
+        let uy = vy / length
+        let headLength: CGFloat = 10
+        var arrow = Path()
+        arrow.move(to: end)
+        arrow.addLine(to: CGPoint(x: end.x - ux * headLength - uy * headLength * 0.55, y: end.y - uy * headLength + ux * headLength * 0.55))
+        arrow.addLine(to: CGPoint(x: end.x - ux * headLength + uy * headLength * 0.55, y: end.y - uy * headLength - ux * headLength * 0.55))
+        arrow.closeSubpath()
+        context.fill(arrow, with: .color(color))
+    }
+
+    private func portPosition(nodeID: UUID, isOutput: Bool) -> CGPoint? {
+        guard let node = nodes.first(where: { $0.id == nodeID }) else { return nil }
+        let center = screenPoint(forWorld: node.position)
+        return CGPoint(
+            x: center.x + (isOutput ? nodeWidth / 2 : -nodeWidth / 2) * scale,
+            y: center.y
+        )
+    }
+
+    private func cardFrame(for node: FloNode) -> CGRect? {
+        guard let size = nodeSizes[node.id] else { return nil }
+        let center = screenPoint(forWorld: node.position)
+        let width = size.width * scale
+        let height = size.height * scale
+        return CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
+    }
+
+    private func screenPoint(forWorld point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: point.x * scale + canvasOffset.width + dragOffset.width,
+            y: point.y * scale + canvasOffset.height + dragOffset.height
+        )
+    }
+
     private var panGesture: some Gesture {
         DragGesture()
             .onChanged { value in
@@ -129,6 +304,7 @@ struct CanvasView: View {
                 canvasOffset.width += value.translation.width
                 canvasOffset.height += value.translation.height
                 dragOffset = .zero
+                saveLayout()
             }
     }
 
@@ -139,156 +315,255 @@ struct CanvasView: View {
             }
             .onEnded { _ in
                 lastScale = scale
+                saveLayout()
             }
     }
 
-    private func addNode() {
-        let center = CGPoint(x: 220 - canvasOffset.width / max(scale, 0.01), y: 220 - canvasOffset.height / max(scale, 0.01))
-        var node = FloNode(
-            position: center,
-            title: "New Transform",
-            input: "{\n  \"value\": 1\n}",
-            transform: "{\n  \"transform\": { \"cur\": {} }\n}",
-            output: ""
+    private func incomingLinks(for nodeID: UUID) -> [IncomingLink] {
+        connections
+            .filter { $0.targetID == nodeID }
+            .map { connection in
+                let sourceTitle = nodes.first(where: { $0.id == connection.sourceID })?.title ?? "node"
+                return IncomingLink(id: connection.id, label: "Disconnect \(sourceTitle)")
+            }
+    }
+
+    private func addNode(kind: FloNodeKind) {
+        let rightmost = nodes.max { $0.position.x < $1.position.x }
+        let worldPoint = CGPoint(
+            x: (rightmost?.position.x ?? 150) + nodeWidth + nodeSpacing,
+            y: rightmost?.position.y ?? 300
         )
-        run(node: &node)
-        nodes.append(node)
+        nodes.append(
+            FloNode(
+                position: worldPoint,
+                title: kind.rawValue,
+                kind: kind,
+                fileURL: kind.defaultFileURL,
+                content: "",
+                output: ""
+            )
+        )
+        reloadFileContents()
+        syncFileWatchers()
+        evaluate()
+        saveLayout()
     }
 
     private func delete(node: FloNode) {
         nodes.removeAll { $0.id == node.id }
+        connections.removeAll { $0.sourceID == node.id || $0.targetID == node.id }
+        syncFileWatchers()
+        evaluate()
+        saveLayout()
     }
 
-    private func run(node: inout FloNode) {
-        let transformStr = std.string(node.transform)
-        let inputStr = std.string(node.input)
-        let transformG = vops.Dict.parseString(transformStr, ".json")
-        guard let transformG = transformG.value else {
-            node.output = "Error: Failed to parse transform JSON"
-            return
-        }
-        guard vops.Dict.getObject(transformG).value != nil else {
-            node.output = "Error: Transform is not an object"
-            return
-        }
-        let inputG = vops.Dict.parseString(inputStr, ".json")
-        guard let inputG = inputG.value else {
-            node.output = "Error: Failed to parse input JSON"
-            return
-        }
-        var functions = vops.flo.Functions(transformG)
-        var processor = vops.flo.Processor(&functions)
-        var optInput = FloOptionalDictG()
-        optInput.value = inputG
-        let result = processor.transform(transformG, optInput)
-        guard let result = result.value else {
-            node.output = "Error: No result"
-            return
-        }
-        node.output = String(vops.Dict.toString(result, true, ".json"))
+    private func saveLayout() {
+        LayoutStore.save(
+            SavedLayout(
+                nodes: nodes.map {
+                    SavedLayout.Node(
+                        id: $0.id,
+                        kind: $0.kind.rawValue,
+                        x: Double($0.position.x),
+                        y: Double($0.position.y),
+                        filePath: $0.fileURL?.path
+                    )
+                },
+                connections: connections.map { SavedLayout.Connection(sourceID: $0.sourceID, targetID: $0.targetID) },
+                offsetWidth: Double(canvasOffset.width),
+                offsetHeight: Double(canvasOffset.height),
+                scale: Double(scale)
+            )
+        )
     }
-}
 
-struct FloNodeView: View {
-    @Binding var node: FloNode
-    var onRun: () -> Void
-    var onDelete: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                TextField("Title", text: $node.title)
-                    .font(.headline)
-                    .textFieldStyle(.plain)
-                Spacer()
-                Button("Run") { onRun() }
-                Button("Delete", role: .destructive) { onDelete() }
+    private func loadLayout() -> Bool {
+        guard let snapshot = LayoutStore.load() else { return false }
+        let restoredNodes: [FloNode] = snapshot.nodes.compactMap { saved in
+            guard let kind = FloNodeKind(rawValue: saved.kind) else { return nil }
+            return FloNode(
+                id: saved.id,
+                position: CGPoint(x: saved.x, y: saved.y),
+                title: kind.rawValue,
+                kind: kind,
+                fileURL: saved.filePath.map { URL(fileURLWithPath: $0) } ?? kind.defaultFileURL,
+                content: "",
+                output: ""
+            )
+        }
+        guard !restoredNodes.isEmpty else { return false }
+        let validIDs = Set(restoredNodes.map(\.id))
+        let kindsByID = Dictionary(uniqueKeysWithValues: restoredNodes.map { ($0.id, $0.kind) })
+        var filtered: [FloConnection] = []
+        for saved in snapshot.connections {
+            guard validIDs.contains(saved.sourceID), validIDs.contains(saved.targetID) else { continue }
+            guard let sourceKind = kindsByID[saved.sourceID], let targetKind = kindsByID[saved.targetID],
+                  sourceKind != .result, targetKind != .data, saved.sourceID != saved.targetID else { continue }
+            if sourceKind == .transform {
+                filtered.removeAll { $0.sourceID == saved.sourceID && $0.targetID != saved.targetID }
             }
-
-            Text("Input JSON")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            PlainTextEditor(text: $node.input)
-                .frame(height: 90)
-                .border(Color.secondary.opacity(0.2))
-
-            Text("Transform JSON")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            PlainTextEditor(text: $node.transform)
-                .frame(height: 140)
-                .border(Color.secondary.opacity(0.2))
-
-            Text("Output")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ScrollView {
-                Text(node.output.isEmpty ? "(no result)" : node.output)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(6)
+            if targetKind == .transform {
+                filtered.removeAll { $0.targetID == saved.targetID && $0.sourceID != saved.sourceID }
             }
-            .frame(height: 100)
-            .background(Color.secondary.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            guard !filtered.contains(where: { $0.sourceID == saved.sourceID && $0.targetID == saved.targetID }) else { continue }
+            filtered.append(FloConnection(sourceID: saved.sourceID, targetID: saved.targetID))
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .shadow(radius: 4)
-    }
-}
-
-struct PlainTextEditor: NSViewRepresentable {
-    @Binding var text: String
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
+        nodes = restoredNodes
+        connections = filtered
+        canvasOffset = CGSize(width: snapshot.offsetWidth, height: snapshot.offsetHeight)
+        dragOffset = .zero
+        scale = min(max(CGFloat(snapshot.scale), 0.25), 3.0)
+        lastScale = scale
+        return true
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let textView = NSTextView()
-        textView.delegate = context.coordinator
-        textView.isRichText = false
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.isContinuousSpellCheckingEnabled = false
-        textView.font = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        textView.backgroundColor = .textBackgroundColor
-        textView.string = text
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.textContainerInset = NSSize(width: 4, height: 4)
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.documentView = textView
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView else { return }
-        if textView.string != text {
-            textView.string = text
+    private func reloadFileContents() {
+        for index in nodes.indices {
+            guard let url = nodes[index].fileURL,
+                  let text = NodeFileActions.readContents(url) else { continue }
+            nodes[index].content = text
         }
-        context.coordinator.text = $text
     }
 
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var text: Binding<String>
+    private func syncFileWatchers(restartAll: Bool = false) {
+        let desiredPaths = Set(nodes.compactMap { $0.fileURL?.standardizedFileURL.path })
+        for key in fileWatchers.keys where !desiredPaths.contains(key) {
+            fileWatchers[key]?.stop()
+            fileWatchers.removeValue(forKey: key)
+        }
+        if restartAll {
+            for watcher in fileWatchers.values { watcher.stop() }
+            fileWatchers = [:]
+        }
+        for node in nodes {
+            guard let url = node.fileURL?.standardizedFileURL else { continue }
+            let key = url.path
+            guard fileWatchers[key] == nil else { continue }
+            fileWatchers[key] = NodeFileWatcher(url: url) {
+                scheduleFileReload()
+            }
+        }
+    }
 
-        init(text: Binding<String>) {
-            self.text = text
+    private func scheduleFileReload() {
+        reloadWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            syncFileWatchers(restartAll: true)
+            reloadFileContents()
+            evaluate()
+        }
+        reloadWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+    }
+
+    private func chooseFile(for nodeID: UUID) {
+        let currentURL = nodes.first(where: { $0.id == nodeID })?.fileURL
+        NodeFileActions.chooseFile(currentURL: currentURL) { url in
+            guard let index = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+            nodes[index].fileURL = url
+            if let text = NodeFileActions.readContents(url) {
+                nodes[index].content = text
+            }
+            syncFileWatchers()
+            evaluate()
+            saveLayout()
+        }
+    }
+
+    private func editFile(for nodeID: UUID) {
+        guard let url = nodes.first(where: { $0.id == nodeID })?.fileURL else { return }
+        NodeFileActions.editFile(at: url)
+    }
+
+    private func moveNode(_ id: UUID, translation: CGSize) {
+        guard let index = nodes.firstIndex(where: { $0.id == id }) else { return }
+        let dx = (translation.width - lastNodeDragTranslation.width) / max(scale, 0.01)
+        let dy = (translation.height - lastNodeDragTranslation.height) / max(scale, 0.01)
+        nodes[index].position.x += dx
+        nodes[index].position.y += dy
+        lastNodeDragTranslation = translation
+    }
+
+    private func finishConnection(from sourceID: UUID, at location: CGPoint) {
+        defer { pendingConnection = nil }
+        guard let target = nodes.last(where: { node in
+            guard node.id != sourceID, node.kind != .data, let frame = cardFrame(for: node) else { return false }
+            return frame.insetBy(dx: -10, dy: -10).contains(location)
+        }) else {
+            connections.removeAll { $0.sourceID == sourceID }
+            evaluate()
+            saveLayout()
+            return
+        }
+        connect(sourceID: sourceID, targetID: target.id)
+    }
+
+    private func connect(sourceID: UUID, targetID: UUID) {
+        guard sourceID != targetID else { return }
+        guard let source = nodes.first(where: { $0.id == sourceID }),
+              let target = nodes.first(where: { $0.id == targetID }),
+              source.kind != .result, target.kind != .data else { return }
+        if source.kind == .transform {
+            connections.removeAll { $0.sourceID == sourceID && $0.targetID != targetID }
+        }
+        if target.kind == .transform {
+            connections.removeAll { $0.targetID == targetID && $0.sourceID != sourceID }
+        }
+        guard !connections.contains(where: { $0.sourceID == sourceID && $0.targetID == targetID }) else { return }
+        connections.append(FloConnection(sourceID: sourceID, targetID: targetID))
+        evaluate()
+        saveLayout()
+    }
+
+    private func disconnect(_ connectionID: UUID) {
+        connections.removeAll { $0.id == connectionID }
+        evaluate()
+        saveLayout()
+    }
+
+    private func evaluate() {
+        let validIDs = Set(nodes.map(\.id))
+        let activeConnections = connections.filter { validIDs.contains($0.sourceID) && validIDs.contains($0.targetID) }
+        let incoming = Dictionary(grouping: activeConnections, by: \.targetID).mapValues { $0.map(\.sourceID) }
+
+        var inDegree = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, 0) })
+        for connection in activeConnections {
+            inDegree[connection.targetID, default: 0] += 1
+        }
+        var queue = nodes.filter { (inDegree[$0.id] ?? 0) == 0 }.map(\.id)
+        var order: [UUID] = []
+        while !queue.isEmpty {
+            let id = queue.removeFirst()
+            order.append(id)
+            for next in activeConnections.filter({ $0.sourceID == id }).map(\.targetID) {
+                inDegree[next, default: 0] -= 1
+                if inDegree[next] == 0 {
+                    queue.append(next)
+                }
+            }
+        }
+        for node in nodes where !order.contains(node.id) {
+            order.append(node.id)
         }
 
-        func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
-            text.wrappedValue = textView.string
+        var outputs: [UUID: String] = [:]
+        for id in order {
+            guard let index = nodes.firstIndex(where: { $0.id == id }) else { continue }
+            switch nodes[index].kind {
+            case .data:
+                outputs[id] = nodes[index].content
+            case .transform:
+                let inputJSON = incoming[id]?.lazy.compactMap { outputs[$0] }.first ?? "{}"
+                let result = runTransform(transformJSON: nodes[index].content, inputJSON: inputJSON)
+                nodes[index].output = result
+                outputs[id] = result
+            case .result:
+                let values = (incoming[id] ?? []).compactMap { outputs[$0] }
+                let result = values.joined(separator: "\n")
+                nodes[index].output = result
+                outputs[id] = result
+            }
         }
     }
 }

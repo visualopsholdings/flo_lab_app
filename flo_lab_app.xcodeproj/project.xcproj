@@ -38,10 +38,10 @@
         "CODE_SIGN_STYLE[config=Release]": "Manual",
         "CURRENT_PROJECT_VERSION": "2",
         "DEVELOPMENT_TEAM[config=Release]": "623HASGL46",
-        "ENABLE_APP_SANDBOX": "YES",
+        "ENABLE_APP_SANDBOX": "NO",
         "ENABLE_HARDENED_RUNTIME": "YES",
         "ENABLE_PREVIEWS": "YES",
-        "ENABLE_USER_SELECTED_FILES": "readonly",
+        "ENABLE_USER_SELECTED_FILES": "NO",
         "GENERATE_INFOPLIST_FILE": "YES",
         "HEADER_SEARCH_PATHS": [
           "$(inherited)",
