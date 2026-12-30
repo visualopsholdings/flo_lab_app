@@ -38,20 +38,20 @@ struct FloNodeView: View {
                         Image(systemName: "play.fill")
                     }
                     .controlSize(.small)
-                    .help("Run")
+                    .hoverHint("Run")
                     .accessibilityLabel("Run")
                 }
                 Button(role: .destructive) { onDelete() } label: {
                     Image(systemName: "trash")
                 }
                 .controlSize(.small)
-                .help("Delete")
+                .hoverHint("Delete")
                 .accessibilityLabel("Delete")
             }
 
             if node.kind == .result {
                 ScrollView {
-                    Text(node.output.isEmpty ? "(no result)" : node.output)
+                    Text(node.outputText.isEmpty ? "(no result)" : node.outputText)
                         .font(.system(.body, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
@@ -66,14 +66,14 @@ struct FloNodeView: View {
                         Image(systemName: "folder")
                     }
                     .controlSize(.small)
-                    .help("Choose…")
+                    .hoverHint("Choose…")
                     .accessibilityLabel("Choose…")
                     Button { onEditFile() } label: {
                         Image(systemName: "square.and.pencil")
                     }
                     .controlSize(.small)
                     .disabled(node.fileURL == nil)
-                    .help("Edit")
+                    .hoverHint("Edit", enabled: node.fileURL != nil)
                     .accessibilityLabel("Edit")
                     Spacer()
                 }
@@ -105,7 +105,7 @@ struct FloNodeView: View {
                             }
                         }
                     }
-                    .help("Input port (right-click to disconnect)")
+                    .hoverHint("Input port (right-click to disconnect)")
             }
         }
         .overlay(alignment: .trailing) {
@@ -122,7 +122,7 @@ struct FloNodeView: View {
                             .onChanged { onConnectionDragChanged($0.location) }
                             .onEnded { onConnectionDragEnded($0.location) }
                     )
-                    .help("Drag to connect to another node")
+                    .hoverHint("Drag to connect to another node")
             }
         }
     }

@@ -44,10 +44,6 @@ final class NodeFileWatcher {
 }
 
 enum NodeFileActions {
-    static func readContents(_ url: URL) -> String? {
-        try? String(contentsOf: url, encoding: .utf8)
-    }
-
     static func chooseFile(currentURL: URL?, completion: @escaping (URL) -> Void) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false

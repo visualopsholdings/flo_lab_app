@@ -11,24 +11,27 @@ struct CanvasView: View {
             title: "data",
             kind: .data,
             fileURL: FloNodeKind.data.defaultFileURL,
-            content: "",
-            output: ""
+            dict: nil,
+            outputDict: nil,
+            outputText: ""
         ),
         FloNode(
             position: CGPoint(x: 450, y: 300),
             title: "transform",
             kind: .transform,
             fileURL: FloNodeKind.transform.defaultFileURL,
-            content: "",
-            output: ""
+            dict: nil,
+            outputDict: nil,
+            outputText: ""
         ),
         FloNode(
             position: CGPoint(x: 750, y: 300),
             title: "result",
             kind: .result,
             fileURL: nil,
-            content: "",
-            output: ""
+            dict: nil,
+            outputDict: nil,
+            outputText: ""
         )
     ]
     @State private var connections: [FloConnection] = []
@@ -102,25 +105,25 @@ struct CanvasView: View {
                 Button { addNode(kind: .data) } label: {
                     Image(systemName: "doc.badge.plus")
                 }
-                .help("Add Data")
+                .hoverHint("Add Data")
                 .accessibilityLabel("Add Data")
 
                 Button { addNode(kind: .transform) } label: {
                     Image(systemName: "wand.and.stars")
                 }
-                .help("Add Transform")
+                .hoverHint("Add Transform")
                 .accessibilityLabel("Add Transform")
 
                 Button { addNode(kind: .result) } label: {
                     Image(systemName: "doc.text.magnifyingglass")
                 }
-                .help("Add Result")
+                .hoverHint("Add Result")
                 .accessibilityLabel("Add Result")
 
                 Button { evaluate() } label: {
                     Image(systemName: "play.circle.fill")
                 }
-                .help("Run All")
+                .hoverHint("Run All")
                 .accessibilityLabel("Run All")
 
                 Button {
@@ -132,8 +135,8 @@ struct CanvasView: View {
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                 }
-                .help("Reset View")
-                .accessibilityLabel("Reset View")
+                .hoverHint("Reset the canvas pan and zoom to their defaults")
+                .accessibilityLabel("Reset the canvas pan and zoom to their defaults")
             }
             .padding(12)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -334,16 +337,16 @@ struct CanvasView: View {
             x: (rightmost?.position.x ?? 150) + nodeWidth + nodeSpacing,
             y: rightmost?.position.y ?? 300
         )
-        nodes.append(
-            FloNode(
-                position: worldPoint,
-                title: kind.rawValue,
-                kind: kind,
-                fileURL: kind.defaultFileURL,
-                content: "",
-                output: ""
-            )
+        let node = FloNode(
+            position: worldPoint,
+            title: kind.rawValue,
+            kind: kind,
+            fileURL: kind.defaultFileURL,
+            dict: nil,
+            outputDict: nil,
+            outputText: ""
         )
+        nodes.append(node)
         reloadFileContents()
         syncFileWatchers()
         evaluate()
@@ -388,8 +391,9 @@ struct CanvasView: View {
                 title: kind.rawValue,
                 kind: kind,
                 fileURL: saved.filePath.map { URL(fileURLWithPath: $0) } ?? kind.defaultFileURL,
-                content: "",
-                output: ""
+                dict: nil,
+                outputDict: nil,
+                outputText: ""
             )
         }
         guard !restoredNodes.isEmpty else { return false }
@@ -400,12 +404,8 @@ struct CanvasView: View {
             guard validIDs.contains(saved.sourceID), validIDs.contains(saved.targetID) else { continue }
             guard let sourceKind = kindsByID[saved.sourceID], let targetKind = kindsByID[saved.targetID],
                   sourceKind != .result, targetKind != .data, saved.sourceID != saved.targetID else { continue }
-            if sourceKind == .transform {
-                filtered.removeAll { $0.sourceID == saved.sourceID && $0.targetID != saved.targetID }
-            }
-            if targetKind == .transform {
-                filtered.removeAll { $0.targetID == saved.targetID && $0.sourceID != saved.sourceID }
-            }
+            filtered.removeAll { $0.sourceID == saved.sourceID && $0.targetID != saved.targetID }
+            filtered.removeAll { $0.targetID == saved.targetID && $0.sourceID != saved.sourceID }
             guard !filtered.contains(where: { $0.sourceID == saved.sourceID && $0.targetID == saved.targetID }) else { continue }
             filtered.append(FloConnection(sourceID: saved.sourceID, targetID: saved.targetID))
         }
@@ -420,9 +420,13 @@ struct CanvasView: View {
 
     private func reloadFileContents() {
         for index in nodes.indices {
-            guard let url = nodes[index].fileURL,
-                  let text = NodeFileActions.readContents(url) else { continue }
-            nodes[index].content = text
+            guard let url = nodes[index].fileURL else { continue }
+            if let dict = DictLoader.load(url: url) {
+                nodes[index].dict = dict
+            } else {
+                nodes[index].dict = nil
+                nodes[index].outputText = "Error: Failed to load \(url.lastPathComponent)"
+            }
         }
     }
 
@@ -462,8 +466,12 @@ struct CanvasView: View {
         NodeFileActions.chooseFile(currentURL: currentURL) { url in
             guard let index = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
             nodes[index].fileURL = url
-            if let text = NodeFileActions.readContents(url) {
-                nodes[index].content = text
+            if let dict = DictLoader.load(url: url) {
+                nodes[index].dict = dict
+                nodes[index].outputText = ""
+            } else {
+                nodes[index].dict = nil
+                nodes[index].outputText = "Error: Failed to load \(url.lastPathComponent)"
             }
             syncFileWatchers()
             evaluate()
@@ -504,12 +512,8 @@ struct CanvasView: View {
         guard let source = nodes.first(where: { $0.id == sourceID }),
               let target = nodes.first(where: { $0.id == targetID }),
               source.kind != .result, target.kind != .data else { return }
-        if source.kind == .transform {
-            connections.removeAll { $0.sourceID == sourceID && $0.targetID != targetID }
-        }
-        if target.kind == .transform {
-            connections.removeAll { $0.targetID == targetID && $0.sourceID != sourceID }
-        }
+        connections.removeAll { $0.sourceID == sourceID && $0.targetID != targetID }
+        connections.removeAll { $0.targetID == targetID && $0.sourceID != sourceID }
         guard !connections.contains(where: { $0.sourceID == sourceID && $0.targetID == targetID }) else { return }
         connections.append(FloConnection(sourceID: sourceID, targetID: targetID))
         evaluate()
@@ -547,22 +551,57 @@ struct CanvasView: View {
             order.append(node.id)
         }
 
-        var outputs: [UUID: String] = [:]
+        var outputs: [UUID: vops.DictG] = [:]
         for id in order {
             guard let index = nodes.firstIndex(where: { $0.id == id }) else { continue }
             switch nodes[index].kind {
             case .data:
-                outputs[id] = nodes[index].content
+                if let dict = nodes[index].dict {
+                    outputs[id] = dict
+                    nodes[index].outputDict = dict
+                    nodes[index].outputText = ""
+                } else {
+                    nodes[index].outputDict = nil
+                    if nodes[index].outputText.isEmpty, nodes[index].fileURL != nil {
+                        nodes[index].outputText = "Error: Failed to load \(nodes[index].fileName)"
+                    }
+                }
             case .transform:
-                let inputJSON = incoming[id]?.lazy.compactMap { outputs[$0] }.first ?? "{}"
-                let result = runTransform(transformJSON: nodes[index].content, inputJSON: inputJSON)
-                nodes[index].output = result
-                outputs[id] = result
+                guard let transform = nodes[index].dict else {
+                    nodes[index].outputDict = nil
+                    nodes[index].outputText = "Error: No transform loaded"
+                    continue
+                }
+                let input = incoming[id]?.lazy.compactMap { outputs[$0] }.first
+                let outcome = runTransform(transform: transform, input: input)
+                if let result = outcome.dict {
+                    nodes[index].outputDict = result
+                    nodes[index].outputText = DictLoader.toText(result)
+                    outputs[id] = result
+                } else {
+                    nodes[index].outputDict = nil
+                    nodes[index].outputText = outcome.error ?? "Error: No result"
+                }
             case .result:
-                let values = (incoming[id] ?? []).compactMap { outputs[$0] }
-                let result = values.joined(separator: "\n")
-                nodes[index].output = result
-                outputs[id] = result
+                let sourceIDs = incoming[id] ?? []
+                var texts: [String] = []
+                var lastDict: vops.DictG?
+                for sourceID in sourceIDs {
+                    if let out = outputs[sourceID] {
+                        texts.append(DictLoader.toText(out))
+                        lastDict = out
+                    } else if let sourceIndex = nodes.firstIndex(where: { $0.id == sourceID }) {
+                        let text = nodes[sourceIndex].outputText
+                        if !text.isEmpty {
+                            texts.append(text)
+                        }
+                    }
+                }
+                nodes[index].outputDict = lastDict
+                nodes[index].outputText = texts.joined(separator: "\n")
+                if let lastDict {
+                    outputs[id] = lastDict
+                }
             }
         }
     }

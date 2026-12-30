@@ -24,8 +24,9 @@ struct FloNode: Identifiable {
     var title: String
     var kind: FloNodeKind
     var fileURL: URL?
-    var content: String
-    var output: String
+    var dict: vops.DictG?
+    var outputDict: vops.DictG?
+    var outputText: String
 
     var fileName: String {
         fileURL?.lastPathComponent ?? "No file selected"
